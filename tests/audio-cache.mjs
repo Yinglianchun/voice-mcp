@@ -12,7 +12,11 @@ let mixCalls = 0;
 let fail = false;
 let lastTtsText = "";
 let mf;
+let streamCalls = 0;
+let finishStream;
+let streamedInput;
 const bindings = {
+  VOICE_STREAM_TOKEN: "test-stream",
   TTS_PROVIDER: "elevenlabs", ELEVENLABS_API_KEY: "test-key",
   ELEVENLABS_VOICE_ID: "test-voice", ELEVENLABS_MODEL_ID: "eleven_v4",
   VOICE_SFX_URL: "https://mixer.test/mix", VOICE_SFX_TOKEN: "test-mixer-token",
@@ -25,6 +29,21 @@ const options = {
   durableObjects: { VOICE_AUDIO_CACHE: { className: "VoiceAudioCache", useSQLite: true } },
   durableObjectsPersist: storage, bindings,
   outboundService: async (request) => {
+    if (request.url.endsWith("/stream?output_format=ulaw_8000")) {
+      streamCalls++;
+      assert.equal(request.headers.get("xi-api-key"), "test-key");
+      streamedInput = await request.json();
+      if (fail) return new Response("private upstream details", { status: 429 });
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array(160).fill(7));
+          finishStream = () => {
+            controller.enqueue(new Uint8Array(160).fill(9));
+            controller.close();
+          };
+        },
+      }));
+    }
     if (request.url === bindings.VOICE_SFX_URL) {
       mixCalls++;
       assert.equal(request.headers.get("Authorization"), "Bearer test-mixer-token");
@@ -111,6 +130,38 @@ try {
   mf = new Miniflare({ ...options, durableObjects: {} });
   assert.equal((await get("Storage unavailable.")).status, 503);
   assert.equal(calls, 9, "missing storage must not fall back to paid TTS");
+  const stream = (text, token = "test-stream") => mf.dispatchFetch("https://voice.test/speak/stream", {
+    method: "POST", headers: { Authorization: "Bearer " + token },
+    body: JSON.stringify({ text, style: "soft" }),
+  });
+  assert.equal((await get("hello", "", "speak/stream")).status, 405);
+  assert.equal((await stream("hello", "wrong")).status, 401);
+  assert.equal((await stream("   ")).status, 400);
+  assert.equal((await stream("[low, close | sfx=body_wet] hello")).status, 400);
+  assert.equal(streamCalls, 0);
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; finishStream?.(); }, 5000);
+  const phone = await stream("Hello.");
+  assert.equal(phone.status, 200);
+  assert.match(phone.headers.get("content-type"), /x-mulaw;rate=8000/);
+  assert.match(phone.headers.get("cache-control"), /no-store/);
+  const reader = phone.body.getReader();
+  const firstChunk = await reader.read();
+  clearTimeout(timer);
+  assert.equal(timedOut, false, "first audio must arrive before the upstream closes");
+  assert.deepEqual(Buffer.from(firstChunk.value), Buffer.alloc(160, 7));
+  assert.equal(streamedInput.text, "[whispers] Hello.");
+  assert.equal(streamedInput.model_id, "eleven_v4");
+  finishStream();
+  assert.deepEqual(Buffer.from((await reader.read()).value), Buffer.alloc(160, 9));
+  assert.equal((await reader.read()).done, true);
+  fail = true;
+  const limited = await stream("Hello.");
+  assert.equal(limited.status, 429);
+  assert.doesNotMatch(await limited.text(), /private upstream/);
+  assert.equal(streamCalls, 2);
+  assert.equal(calls, 9);
+  console.log("Phone streaming checks passed without cache storage.");
   console.log("Audio cache integration checks passed (mocked TTS; no credits used).");
 } finally {
   await mf?.dispose();

@@ -18,6 +18,7 @@ import { DurableObject } from "cloudflare:workers";
 // =============================================================================
 
 export interface Env {
+  VOICE_STREAM_TOKEN?: string;
   VOICE_AUDIO_CACHE: DurableObjectNamespace;
   TTS_PROVIDER?: string;
   DASHSCOPE_API_KEY?: string;
@@ -2560,6 +2561,55 @@ async function generateDashScopeAudio(env: Env, input: SpeakInput): Promise<Audi
   }
 }
 
+// Telephone audio bypasses the MP3 cache, timestamp alignment and offline mixer.
+async function streamPhoneAudio(request: Request, env: Env): Promise<Response> {
+  const error = (status: number, message: string) =>
+    Response.json({ error: message }, { status, headers: { "Cache-Control": "no-store" } });
+  if (request.method !== "POST") return error(405, "POST required");
+  if (!env.VOICE_STREAM_TOKEN) return error(503, "Streaming disabled");
+  if (request.headers.get("Authorization") !== `Bearer ${env.VOICE_STREAM_TOKEN}`) {
+    return error(401, "Unauthorized");
+  }
+  const parsed = z.object({
+    text: z.string().max(2000),
+    style: z.string().max(64).optional(),
+    raw_tags: z.boolean().optional(),
+  }).safeParse(await request.json().catch(() => null));
+  if (!parsed.success) return error(400, "Invalid speech input");
+  const input = normalizeSpeakInput(parsed.data);
+  if (getVoiceSfxDirectives(input.text).length) return error(400, "Use /speak for SFX");
+  const invalid = getSpeakInputError(input.text);
+  if (invalid) return error(400, invalid);
+  const voice = resolveElevenLabsVoice(env, input);
+  if (getTtsProvider(env) !== "elevenlabs" || !env.ELEVENLABS_API_KEY || !voice.voiceId) {
+    return error(503, "ElevenLabs streaming unavailable");
+  }
+  const url = `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voice.voiceId)}/stream?output_format=ulaw_8000`;
+  try {
+    const upstream = await fetch(url, {
+      method: "POST",
+      signal: request.signal,
+      headers: { "xi-api-key": env.ELEVENLABS_API_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text: buildElevenLabsText(env, input),
+        model_id: getElevenLabsModel(env),
+        voice_settings: getElevenLabsVoiceSettings(env),
+        language_code: voice.languageCode || undefined,
+      }),
+    });
+    if (!upstream.ok || !upstream.body || upstream.headers.get("content-type")?.includes("json")) {
+      await upstream.body?.cancel();
+      return error(upstream.status === 429 ? 429 : 502, "Speech stream unavailable");
+    }
+    return new Response(upstream.body, { headers: {
+      "Content-Type": "audio/x-mulaw;rate=8000;channels=1",
+      "Cache-Control": "no-store, no-transform",
+    } });
+  } catch {
+    return error(502, "Speech stream unavailable");
+  }
+}
+
 async function generateElevenLabsAudio(env: Env, input: SpeakInput): Promise<AudioResult> {
   try {
     const apiKey = env.ELEVENLABS_API_KEY;
@@ -3245,6 +3295,8 @@ export default {
         audio_cache: env.VOICE_AUDIO_CACHE ? 'persistent' : 'unavailable',
       }, { headers: corsHeaders });
     }
+
+    if (path === "/speak/stream") return streamPhoneAudio(request, env);
 
     // Both old /speak links and Bridge's /speak-cached links reuse stored audio.
     // POST avoids URL-length limits and shares the same recipe cache.

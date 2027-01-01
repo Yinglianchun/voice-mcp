@@ -1,5 +1,19 @@
 # voice-mcp
 
+### Telephone audio (optional)
+
+Set the Worker secret `VOICE_STREAM_TOKEN` to a strong random value shared only with the
+phone backend. Without it this route returns 503. Existing routes need no changes.
+With ElevenLabs configured, send `POST /speak/stream` with
+`Authorization: Bearer <VOICE_STREAM_TOKEN>`, `Content-Type: application/json` and
+`{"text":"Hello.","style":"soft"}`. Text is limited to 2000 UTF-16 code units.
+`style` and `raw_tags` are optional. Use the original `/speak` for offline SFX.
+
+Read the response incrementally as raw mono μ-law at 8000 Hz, without a WAV header.
+This streams audio for one submitted utterance. It does not cache audio or supply timestamps.
+For Twilio bidirectional Media Streams, the caller must base64-encode audio into media
+messages and stop forwarding old chunks and send `clear` on interruption.
+
 An MCP (Model Context Protocol) server for AI voice synthesis with an inline audio player. Give your AI assistant a custom cloned voice!
 
 ![License](https://img.shields.io/badge/license-MIT-green)
